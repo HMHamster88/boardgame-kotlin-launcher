@@ -1,6 +1,7 @@
 package boardgame.launcher.desktop
 
 import boardgame.launcher.LauncherHost
+import boardgame.launcher.MdnsAdvertiser
 import boardgame.launcher.update.CoreResolver
 import boardgame.launcher.update.GithubReleases
 import boardgame.launcher.update.JvmFileOps
@@ -24,6 +25,8 @@ private const val DEFAULT_CORE_HOMEPAGE = "https://github.com/HMHamster88/boardg
  *  - DEV               "true" watches core/game jars and reloads them on rebuild
  *  - DEV_MODULES       game repo roots for DEV, separated by ';' (default: sibling repos)
  *  - NO_CLI            "1" to run without the interactive console
+ *  - MDNS              "false"/"0"/"no"/"off" disables mDNS publication (default: enabled)
+ *  - MDNS_HOSTNAME     mDNS hostname, default "boardgames" (reachable as boardgames.local)
  */
 fun main() {
     val dataDir = File(System.getenv("DATA_DIR") ?: File(System.getProperty("user.home"), "boardgame-kotlin").path)
@@ -35,6 +38,9 @@ fun main() {
         "false" -> false
         else -> !dev
     }
+    val mdnsEnabled = System.getenv("MDNS")?.trim()?.lowercase() !in setOf("false", "0", "no", "off")
+    val mdnsHostname = System.getenv("MDNS_HOSTNAME")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: MdnsAdvertiser.DEFAULT_HOSTNAME
 
     val http = UrlConnectionHttp()
     val installer = ModuleInstaller(http, JvmFileOps(), GithubReleases(http))
@@ -62,7 +68,14 @@ fun main() {
         ?: (if (dev) devFrontDir(coreJar) else null)
         ?: File(dataDir, "core/front")
 
-    val host = LauncherHost(dataDir, port, frontDir, checkForUpdates = checkForUpdates)
+    val host = LauncherHost(
+        dataDir,
+        port,
+        frontDir,
+        checkForUpdates = checkForUpdates,
+        mdnsEnabled = mdnsEnabled,
+        mdnsHostname = mdnsHostname
+    )
 
     val devModules = if (dev) resolveDevModules(coreJar, System.getenv("DEV_MODULES")) else emptyList()
     var watcher: DevWatcher? = null
@@ -79,6 +92,7 @@ fun main() {
     println("  data: $dataDir")
     println("  core: ${loadedCoreJar.absolutePath}${resolved?.let { " (${it.version})" } ?: ""}")
     println("  open: http://127.0.0.1:$port")
+    host.mdnsUrl?.let { mdnsUrl -> println("        $mdnsUrl  (mDNS)") }
     val lanEndpoints = host.lanEndpoints()
     if (lanEndpoints.isEmpty()) {
         println("        (no external IPv4 interfaces found)")

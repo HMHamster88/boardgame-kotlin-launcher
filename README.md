@@ -25,12 +25,13 @@ Implemented:
   parsing, version compare, traversal and resolver behaviour.
 - `host/` — `LauncherHost`: Ktor CIO server (`/ws`, `/server-info`, static fronts), file-backed
   document store, injectable `PluginLoader` (`URLClassLoader` on desktop, `DexClassLoader` on
-  Android), shared `HttpURLConnection` client, and access to the running core for the CLI.
+  Android), shared `HttpURLConnection` client, access to the running core for the CLI, and mDNS
+  publication (`MdnsAdvertiser` via JmDNS) of `boardgames.local` and `_boardgames._tcp.local`.
 - `desktop/` — console launcher: resolves the core via `CoreResolver` (or `CORE_JAR`), optional
   `CHECK_FOR_UPDATES=true`, and a CLI (`game-modules list|add`, `users list`, `users roles add|remove`).
 - `android-app/` — foreground service + WebView; extracts the core into
-  `<dataDir>/core/<version>/back/core.jar`, game modules and fronts from APK assets, and loads plugins
-  with `DexClassLoader` (read-only mark). Serves the SPA on `127.0.0.1:8080`; WebView is padded by
+  `<dataDir>/core/<version>/back/core.jar`, game modules and fronts from APK assets, loads plugins
+  with `DexClassLoader` (read-only mark), and holds a `MulticastLock` for mDNS publication. Serves the SPA on `127.0.0.1:8080`; WebView is padded by
   system-bar insets (Android 15 edge-to-edge). Bottom **Game** / **Console** tabs switch between the
   SPA and an in-app console that shows host/core logs (including the reachable LAN URLs) and runs the
   same commands as the desktop CLI (`help`, `game-modules list|add`, `users ...`). The Game tab has
@@ -68,9 +69,25 @@ adb shell am start -n boardgame.launcher.android/.MainActivity
 ```
 
 Desktop env: `DATA_DIR`, `PORT`, `CORE_JAR`, `CORE_HOMEPAGE`, `CHECK_FOR_UPDATES`, `FRONT_DIR`, `DEV`,
-`DEV_MODULES`, `SKIP_DEFAULT_GAMES`, `NO_CLI`.
+`DEV_MODULES`, `SKIP_DEFAULT_GAMES`, `NO_CLI`, `MDNS`, `MDNS_HOSTNAME`.
 `CHECK_FOR_UPDATES` defaults to **true** outside dev mode; `DEV=true` turns it off unless it is set
 explicitly (`true`/`false`).
+
+## mDNS / LAN name
+
+The server is published on the LAN via mDNS by default:
+
+- hostname: `boardgames.local` (`MDNS_HOSTNAME` overrides the label);
+- service: `_boardgames._tcp.local` with the server port and `path=/` TXT record;
+- desktop URL: `http://boardgames.local:8000` (or the configured `PORT`);
+- Android URL: `http://boardgames.local:8080`;
+- `MDNS=false` (also `0`, `no`, `off`) disables publication.
+
+If another device already owns `boardgames.local`, JmDNS renames the advertised name (for example
+`boardgames-2.local`) and the launcher logs a warning with the actual URL. Resolving `.local` in a
+browser requires an mDNS-capable client OS (Windows 10+, macOS/iOS, Linux with Avahi/`nss-mdns`);
+UDP 5353 must be allowed by the host firewall. On Android the app holds a `MulticastLock` so
+multicast queries reach JmDNS.
 CLI: `game-modules list|add <homepage>`, `users list`, `users roles add|remove <userId> <role>`, `help`, `exit`.
 
 ## Hot reload (development)

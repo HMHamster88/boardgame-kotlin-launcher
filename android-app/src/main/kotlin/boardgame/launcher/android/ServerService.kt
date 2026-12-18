@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import boardgame.launcher.LauncherHost
@@ -30,6 +31,7 @@ class ServerService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var host: LauncherHost? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,6 +39,16 @@ class ServerService : Service() {
         super.onCreate()
         createChannel()
         startForegroundCompat("Starting server…")
+        try {
+            multicastLock = applicationContext.getSystemService(WifiManager::class.java)
+                ?.createMulticastLock("boardgame-mdns")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        } catch (t: Throwable) {
+            AppConsole.println("[service] multicast lock failed: ${t.message}")
+        }
         scope.launch {
             try {
                 val dataDir = File(filesDir, "boardgame-kotlin").apply { mkdirs() }
@@ -68,8 +80,10 @@ class ServerService : Service() {
                         AppConsole.println("[service] open ${endpoint.url} (${endpoint.interfaceName})")
                     }
                 }
+                val mdnsUrl = launcher.mdnsUrl
                 val lanUrl = lanEndpoints.firstOrNull()?.url
-                updateNotification(if (lanUrl != null) "Running on $lanUrl" else "Running on port $PORT")
+                val runningUrl = mdnsUrl ?: lanUrl
+                updateNotification(if (runningUrl != null) "Running on $runningUrl" else "Running on port $PORT")
             } catch (t: Throwable) {
                 AppConsole.println("[service] failed: ${t.message}")
                 updateNotification("Failed: ${t.message}")
@@ -80,6 +94,8 @@ class ServerService : Service() {
     override fun onDestroy() {
         AppConsole.commandHandler = null
         host?.stop()
+        runCatching { multicastLock?.release() }
+        multicastLock = null
         scope.cancel()
         super.onDestroy()
     }

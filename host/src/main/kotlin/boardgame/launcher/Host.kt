@@ -52,6 +52,40 @@ import java.net.NetworkInterface
 /** A reachable LAN URL together with the network interface it belongs to. */
 data class LanEndpoint(val interfaceName: String, val url: String)
 
+/** A private IPv4 address on an active local interface, used for LAN URLs and mDNS. */
+internal data class LanAddress(val interfaceName: String, val address: Inet4Address, val multicast: Boolean)
+
+internal fun lanAddresses(): List<LanAddress> {
+    val virtualMarkers = listOf(
+        "virtual", "vbox", "vmware", "docker", "wsl", "hyper-v", "vethernet",
+        "host-only", "tailscale", "vpn", "tun", "tap"
+    )
+    val addresses = mutableListOf<LanAddress>()
+    runCatching {
+        NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { network ->
+            if (!network.isUp || network.isLoopback) return@forEach
+            val displayName = network.displayName?.takeIf { it.isNotBlank() } ?: network.name
+            val label = "${network.name} $displayName".lowercase()
+            if (virtualMarkers.any { label.contains(it) }) return@forEach
+            val multicast = runCatching { network.supportsMulticast() }.getOrDefault(false)
+            network.inetAddresses.toList().forEach { address ->
+                if (address is Inet4Address && !address.isLoopbackAddress && isPrivateAddress(address.hostAddress)) {
+                    addresses += LanAddress(displayName, address, multicast)
+                }
+            }
+        }
+    }
+    return addresses.distinctBy { it.address.hostAddress }
+}
+
+private fun isPrivateAddress(address: String): Boolean {
+    val parts = address.split('.').mapNotNull { it.toIntOrNull() }
+    if (parts.size != 4) return false
+    return parts[0] == 10 ||
+        (parts[0] == 172 && parts[1] in 16..31) ||
+        (parts[0] == 192 && parts[1] == 168)
+}
+
 /**
  * Platform host: Ktor server, document store, plugin classloading and console.
  * Runs on the desktop launcher and inside the Android app; only the [PluginLoader] differs.
@@ -62,6 +96,8 @@ class LauncherHost(
     private val frontDir: File,
     private val pluginLoader: PluginLoader = UrlPluginLoader(),
     override val checkForUpdates: Boolean = false,
+    private val mdnsEnabled: Boolean = true,
+    private val mdnsHostname: String = MdnsAdvertiser.DEFAULT_HOSTNAME,
     console: HostConsole? = null
 ) : HostServices {
 
@@ -76,7 +112,12 @@ class LauncherHost(
         private set
 
     private var currentCoreJar: File? = null
+    private var mdnsAdvertiser: MdnsAdvertiser? = null
     private val webSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<DefaultWebSocketServerSession>()
+
+    /** mDNS URL for the running server, or null when mDNS is disabled or unavailable. */
+    val mdnsUrl: String?
+        get() = mdnsAdvertiser?.url
 
     fun gameModules() = core.gameModules()
 
@@ -169,6 +210,19 @@ class LauncherHost(
         }.start(wait = false)
 
         log("listening on http://127.0.0.1:$port")
+        if (mdnsEnabled) {
+            val advertiser = MdnsAdvertiser(
+                port = port,
+                hostname = mdnsHostname,
+                txt = mapOf("path" to "/"),
+                log = ::log
+            )
+            if (advertiser.start()) {
+                mdnsAdvertiser = advertiser
+            } else {
+                advertiser.close()
+            }
+        }
     }
 
     /**
@@ -219,6 +273,8 @@ class LauncherHost(
     }
 
     fun stop() {
+        mdnsAdvertiser?.close()
+        mdnsAdvertiser = null
         closeWebSockets()
         stopCore()
         server?.stop(0, 1500)
@@ -238,37 +294,13 @@ class LauncherHost(
      * (Docker, WSL, VPN, Hyper-V, …) and non-private IPv4 addresses are skipped; the desktop console
      * prints this list after startup.
      */
-    fun lanEndpoints(port: Int = this.port): List<LanEndpoint> {
-        val virtualMarkers = listOf(
-            "virtual", "vbox", "vmware", "docker", "wsl", "hyper-v", "vethernet",
-            "host-only", "tailscale", "vpn", "tun", "tap"
-        )
-        val endpoints = mutableListOf<LanEndpoint>()
-        runCatching {
-            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { network ->
-                if (!network.isUp || network.isLoopback) return@forEach
-                val displayName = network.displayName?.takeIf { it.isNotBlank() } ?: network.name
-                val label = "${network.name} $displayName".lowercase()
-                if (virtualMarkers.any { label.contains(it) }) return@forEach
-                network.inetAddresses.toList().forEach { address ->
-                    if (address is Inet4Address && !address.isLoopbackAddress && isPrivate(address.hostAddress)) {
-                        endpoints += LanEndpoint(displayName, "http://${address.hostAddress}:$port")
-                    }
-                }
-            }
-        }
-        return endpoints.distinctBy { it.url }.sortedBy { it.url }
-    }
+    fun lanEndpoints(port: Int = this.port): List<LanEndpoint> =
+        lanAddresses()
+            .map { LanEndpoint(it.interfaceName, "http://${it.address.hostAddress}:$port") }
+            .distinctBy { it.url }
+            .sortedBy { it.url }
 
     private fun lanUrls(port: Int): List<String> = lanEndpoints(port).map { it.url }
-
-    private fun isPrivate(address: String): Boolean {
-        val parts = address.split('.').mapNotNull { it.toIntOrNull() }
-        if (parts.size != 4) return false
-        return parts[0] == 10 ||
-            (parts[0] == 172 && parts[1] in 16..31) ||
-            (parts[0] == 192 && parts[1] == 168)
-    }
 
     private fun log(message: String) {
         console.println("[host] $message")
