@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Clone core and CAH dependencies
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/HMHamster88/boardgame-kotlin-core.git ../core
+          git clone --depth 1 https://github.com/HMHamster88/boardgame-kotlin-cah.git ../cah
+
+      - name: Build core jar and front
+        shell: pwsh
+        run: |
+          Set-Location ..\core
+          npm ci && npm run build-all && .\gradlew.bat :back:jar --no-daemon
+
+      - name: Build CAH jar and front
+        shell: pwsh
+        run: |
+          Set-Location ..\cah
+          npm ci && npm run build-front && .\gradlew.bat :back:jar --no-daemon
+
+      - name: Configure Android SDK path
+        shell: pwsh
+        run: |
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          if (-not $sdk) { throw "ANDROID_HOME / ANDROID_SDK_ROOT is not set" }
+          "sdk.dir=$($sdk -replace '\\', '/')" | Set-Content -Path local.properties -Encoding ascii
+
+      - name: Build launcher release
+        shell: pwsh
+        run: |
+          $env:RELEASE_VERSION = ($env:GITHUB_REF_NAME -replace '^v', '')
+          .\gradlew.bat release --no-daemon
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ASSETS=(
+            "build/dist/boardgame-launcher-${VERSION}.jar"
+            "build/dist/boardgame-launcher-${VERSION}-desktop.zip"
+            "build/dist/boardgame-launcher-${VERSION}-windows.zip"
+            "build/dist/boardgame-launcher-${VERSION}.apk"
+          )
+          for asset in "${ASSETS[@]}"; do
+            if [ ! -f "$asset" ]; then
+              echo "Missing release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+              --title "boardgame-launcher ${VERSION}" \
+              --generate-notes \
+              --verify-tag \
+              --latest
+          fi
